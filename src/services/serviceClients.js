@@ -1,25 +1,40 @@
 const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY;
 const PLAYER_SERVICE_URL = process.env.PLAYER_SERVICE_URL;
 const GAME_SERVICE_URL = process.env.GAME_SERVICE_URL;
+const SERVICE_REQUEST_TIMEOUT_MS = 15_000;
+const SERVICE_REQUEST_ATTEMPTS = 3;
+const SERVICE_RETRY_DELAY_MS = 1_000;
+
+function waitForRetry() {
+  return new Promise((resolve) => setTimeout(resolve, SERVICE_RETRY_DELAY_MS));
+}
 
 async function postJson(url, body, internal = true) {
   const headers = { 'Content-Type': 'application/json' };
   if (internal) headers['X-Internal-Api-Key'] = INTERNAL_API_KEY;
 
-  let response;
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(5000),
-    });
-  } catch (cause) {
-    const error = new Error('A required internal service is unavailable.');
-    error.status = 503;
-    error.cause = cause;
-    throw error;
+  let response = null;
+  for (let attempt = 0; attempt < SERVICE_REQUEST_ATTEMPTS; attempt += 1) {
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(SERVICE_REQUEST_TIMEOUT_MS),
+      });
+      if (response.status < 500 || attempt === SERVICE_REQUEST_ATTEMPTS - 1) break;
+      await response.body?.cancel();
+    } catch (cause) {
+      if (attempt === SERVICE_REQUEST_ATTEMPTS - 1) {
+        const error = new Error('A required internal service is unavailable.');
+        error.status = 503;
+        error.cause = cause;
+        throw error;
+      }
+    }
+    await waitForRetry();
   }
+
   const result = await response.json().catch(() => ({}));
   if (!response.ok) {
     const error = new Error(result.error || `Service request failed with status ${response.status}.`);
