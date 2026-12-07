@@ -80,7 +80,7 @@ async function getOrCreateOpenSession(stakeAmount) {
   }
 }
 
-async function reservePlayer({ sessionId, telegramId, cartelaNumber, stakeAmount, firstName, username, card }) {
+async function reserveRoomEntry({ sessionId, telegramId, stakeAmount, firstName, username, entryEndsAt }) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -102,43 +102,93 @@ async function reservePlayer({ sessionId, telegramId, cartelaNumber, stakeAmount
       error.code = 'STAKE_MISMATCH';
       throw error;
     }
+    if (Date.now() >= entryEndsAt) {
+      const error = new Error('The room entry window has ended.');
+      error.code = 'SESSION_LOCKED';
+      throw error;
+    }
 
     const existing = await client.query(
       `SELECT cartela_number, card_data, stake_paid
        FROM room_session_players
-       WHERE session_id = $1 AND telegram_id = $2`,
+       WHERE session_id = $1 AND telegram_id = $2
+       FOR UPDATE`,
       [sessionId, telegramId]
     );
     if (existing.rowCount) {
       const membership = existing.rows[0];
-      if (membership.cartela_number !== cartelaNumber) {
-        const error = new Error(`You already reserved cartela ${membership.cartela_number} in this session.`);
-        error.code = 'ALREADY_JOINED';
-        throw error;
-      }
       await client.query('COMMIT');
-      return { created: false, paid: membership.stake_paid, card: membership.card_data };
-    }
-
-    const occupied = await client.query(
-      `SELECT 1 FROM room_session_players
-       WHERE session_id = $1 AND cartela_number = $2`,
-      [sessionId, cartelaNumber]
-    );
-    if (occupied.rowCount) {
-      const error = new Error('That cartela has already been selected.');
-      error.code = 'CARTELA_TAKEN';
-      throw error;
+      return {
+        created: false,
+        paid: membership.stake_paid,
+        cartelaNumber: membership.cartela_number,
+        card: membership.card_data,
+      };
     }
 
     await client.query(
       `INSERT INTO room_session_players
        (session_id, telegram_id, cartela_number, stake_amount, first_name, username, card_data, stake_paid)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, FALSE)`,
-      [sessionId, telegramId, cartelaNumber, stakeAmount, firstName, username, JSON.stringify(card)]
+       VALUES ($1, $2, NULL, $3, $4, $5, NULL, FALSE)`,
+      [sessionId, telegramId, stakeAmount, firstName, username]
     );
     await client.query('COMMIT');
-    return { created: true, paid: false, card };
+    return { created: true, paid: false, cartelaNumber: null, card: null };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+async function assignCartela({ sessionId, telegramId, cartelaNumber, card, selectionEndsAt }) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const sessionResult = await client.query(
+      'SELECT status FROM room_sessions WHERE id = $1 FOR UPDATE',
+      [sessionId]
+    );
+    if (!sessionResult.rowCount || sessionResult.rows[0].status !== 'OPEN' ||
+        Date.now() >= selectionEndsAt) {
+      const error = new Error('The cartela selection window has ended.');
+      error.code = 'SESSION_LOCKED';
+      throw error;
+    }
+
+    const membershipResult = await client.query(
+      `SELECT cartela_number, card_data, stake_paid
+       FROM room_session_players
+       WHERE session_id = $1 AND telegram_id = $2
+       FOR UPDATE`,
+      [sessionId, telegramId]
+    );
+    if (!membershipResult.rowCount || !membershipResult.rows[0].stake_paid) {
+      const error = new Error('Enter the room before choosing a cartela.');
+      error.code = 'NOT_JOINED';
+      throw error;
+    }
+
+    const membership = membershipResult.rows[0];
+    if (membership.cartela_number !== null) {
+      if (membership.cartela_number !== cartelaNumber) {
+        const error = new Error(`You already selected cartela ${membership.cartela_number}.`);
+        error.code = 'ALREADY_JOINED';
+        throw error;
+      }
+      await client.query('COMMIT');
+      return { created: false, card: membership.card_data };
+    }
+
+    await client.query(
+      `UPDATE room_session_players
+       SET cartela_number = $1, card_data = $2::jsonb
+       WHERE session_id = $3 AND telegram_id = $4`,
+      [cartelaNumber, JSON.stringify(card), sessionId, telegramId]
+    );
+    await client.query('COMMIT');
+    return { created: true, card };
   } catch (error) {
     await client.query('ROLLBACK');
     if (error.code === '23505') {
@@ -152,12 +202,26 @@ async function reservePlayer({ sessionId, telegramId, cartelaNumber, stakeAmount
   }
 }
 
-async function markStakePaid(sessionId, telegramId) {
+async function clearCartelaSelection(sessionId, telegramId) {
   await pool.query(
-    `UPDATE room_session_players SET stake_paid = TRUE
-     WHERE session_id = $1 AND telegram_id = $2`,
+    `UPDATE room_session_players
+     SET cartela_number = NULL, card_data = NULL
+     WHERE session_id = $1 AND telegram_id = $2 AND stake_paid = TRUE`,
     [sessionId, telegramId]
   );
+}
+
+async function markStakePaid(sessionId, telegramId) {
+  const result = await pool.query(
+    `UPDATE room_session_players SET stake_paid = TRUE
+     WHERE session_id = $1 AND telegram_id = $2 AND stake_paid = FALSE`,
+    [sessionId, telegramId]
+  );
+  if (!result.rowCount) {
+    const error = new Error('The room entry was closed before the stake could be finalized.');
+    error.code = 'SESSION_LOCKED';
+    throw error;
+  }
 }
 
 async function removeUnpaidReservation(sessionId, telegramId) {
@@ -168,21 +232,50 @@ async function removeUnpaidReservation(sessionId, telegramId) {
   );
 }
 
-async function lockSession(sessionId) {
-  const result = await pool.query(
-    `UPDATE room_sessions SET status = 'LOCKED'
-     WHERE id = $1 AND status = 'OPEN'
-     RETURNING id`,
-    [sessionId]
+async function removeSessionPlayer(sessionId, telegramId) {
+  await pool.query(
+    'DELETE FROM room_session_players WHERE session_id = $1 AND telegram_id = $2',
+    [sessionId, telegramId]
   );
-  return result.rowCount > 0;
+}
+
+async function lockSession(sessionId) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(
+      `UPDATE room_sessions SET status = 'LOCKED'
+       WHERE id = $1 AND status = 'OPEN'`,
+      [sessionId]
+    );
+    const unselected = await client.query(
+      `SELECT telegram_id, stake_amount
+       FROM room_session_players
+       WHERE session_id = $1 AND cartela_number IS NULL
+       ORDER BY joined_at`,
+      [sessionId]
+    );
+    await client.query('COMMIT');
+    return unselected.rows.map((player) => ({
+      telegramId: player.telegram_id,
+      stakeAmount: Number(player.stake_amount),
+    }));
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 module.exports = {
   findActiveMembership,
   getOrCreateOpenSession,
-  reservePlayer,
+  reserveRoomEntry,
+  assignCartela,
+  clearCartelaSelection,
   markStakePaid,
   removeUnpaidReservation,
+  removeSessionPlayer,
   lockSession,
 };

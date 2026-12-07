@@ -44,6 +44,7 @@ app.use((error, _req, res, _next) => {
     STAKE_MISMATCH: 409,
     CARTELA_TAKEN: 409,
     ALREADY_JOINED: 409,
+    NOT_JOINED: 409,
     INSUFFICIENT_BALANCE: 402,
     PLAYER_NOT_FOUND: 404,
     PLAYER_BANNED: 403,

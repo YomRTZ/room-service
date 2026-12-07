@@ -43,8 +43,17 @@ async function debitStake({ telegramId, amount, idempotencyKey }) {
   });
 }
 
+async function refundStake({ telegramId, amount, sessionId }) {
+  return postJson(`${PLAYER_SERVICE_URL}/internal/wallet/stakes/refund`, {
+    telegramId,
+    amount,
+    originalIdempotencyKey: `stake:${sessionId}:${telegramId}`,
+    idempotencyKey: `refund:unselected:${sessionId}:${telegramId}`,
+  });
+}
+
 async function notifyGame(path, body) {
   return postJson(`${GAME_SERVICE_URL}${path}`, body);
 }
 
-module.exports = { resolvePlayer, debitStake, notifyGame };
+module.exports = { resolvePlayer, debitStake, refundStake, notifyGame };
