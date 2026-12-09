@@ -141,7 +141,7 @@ router.get('/lobby', async (req, res, next) => {
           ...await getLobby(membership),
           joined: true,
           cartelaNumber: membership.cartela_number,
-          card: state.status === 'PLAYING' ? membership.card_data : null,
+          card: membership.card_data,
         });
       }
     }
@@ -310,7 +310,7 @@ router.post('/cartela', async (req, res, next) => {
       throw error;
     }
 
-    res.json({ sessionId, cartelaNumber, status: 'selected' });
+    res.json({ sessionId, cartelaNumber, card, status: 'selected' });
   } catch (error) {
     next(error);
   }
