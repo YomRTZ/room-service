@@ -64,13 +64,23 @@ app.use((error, _req, res, _next) => {
   });
 });
 
+function startKeepAlive(port) {
+  const interval = 4 * 60 * 1000;
+  setInterval(() => {
+    fetch(`http://127.0.0.1:${port}/health`).catch(() => {});
+  }, interval);
+}
+
 async function start() {
   for (const name of ['INTERNAL_API_KEY', 'PLAYER_SERVICE_URL', 'GAME_SERVICE_URL']) {
     if (!process.env[name]) throw new Error(`${name} is required.`);
   }
   await redis.connect();
   await runMigrations();
-  app.listen(PORT, () => console.log(`room-service running on port ${PORT}`));
+  app.listen(PORT, () => {
+    console.log(`room-service running on port ${PORT}`);
+    startKeepAlive(PORT);
+  });
 }
 
 start().catch((error) => {
