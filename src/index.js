@@ -3,9 +3,7 @@ const redis = require('./config/redis');
 const roomRoutes = require('./routes/roomRoutes');
 const internalRoutes = require('./routes/internalRoutes');
 const runMigrations = require('./config/runMigrations');
-const dotenv = require('dotenv');
 
-dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 3002);
 const allowedOrigins = [...new Set([
