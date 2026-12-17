@@ -428,7 +428,6 @@ router.post('/leave', async (req, res, next) => {
       const { removeSessionPlayer } = require('../repositories/roomRepository');
       await removeSessionPlayer(sessionId, player.telegramId);
       await notifyGame(`/internal/sessions/${sessionId}/refresh`, {});
-      await refreshUser().catch(() => {});
       return res.json({
         sessionId,
         left: true,
@@ -438,12 +437,42 @@ router.post('/leave', async (req, res, next) => {
       });
     }
 
-    // ── Case 3: paid, cartela chosen — cancel the whole session ─────────────
-    // No refund for this player; game ends for everyone.
+    // ── Case 3: paid, cartela chosen ─────────────────────────────────────────
+    // Check how many players remain. If this is the only player (solo case
+    // after a timer restart), refund them and cancel cleanly. If multiple
+    // players are present, cancelling affects everyone — no refund for the
+    // player who chose to leave.
+    const remainingPlayers = await redis.hVals(`session:${sessionId}:players`);
+    const isSolo = remainingPlayers.length <= 1;
+
+    if (isSolo) {
+      // Refund the solo player and cancel the session.
+      const refund = await refundStake({
+        telegramId: player.telegramId,
+        amount: membership.stakeAmount,
+        sessionId,
+      });
+      await redis.hDel(`session:${sessionId}:players`, player.telegramId);
+      const { removeSessionPlayer } = require('../repositories/roomRepository');
+      await removeSessionPlayer(sessionId, player.telegramId);
+      try {
+        await cancelSessionInGameService(sessionId);
+      } catch (err) {
+        if (err.status !== 404 && err.status !== 409) throw err;
+      }
+      return res.json({
+        sessionId,
+        left: true,
+        refunded: refund.refunded,
+        gameCancelled: true,
+        balance: refund.balance,
+      });
+    }
+
+    // Multiple players — cancel affects everyone, no refund for the leaver.
     try {
       await cancelSessionInGameService(sessionId);
     } catch (err) {
-      // If game-service already cancelled it, that's fine.
       if (err.status !== 404 && err.status !== 409) throw err;
     }
     return res.json({ sessionId, left: true, refunded: false, gameCancelled: true });

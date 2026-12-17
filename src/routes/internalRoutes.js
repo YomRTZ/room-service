@@ -1,7 +1,7 @@
 const express = require('express');
 const redis = require('../config/redis');
 const requireInternalKey = require('../middleware/requireInternalKey');
-const { lockSession, completeSession, removeSessionPlayer, persistSessionPhase } = require('../repositories/roomRepository');
+const { lockSession, reopenSession, completeSession, removeSessionPlayer, persistSessionPhase } = require('../repositories/roomRepository');
 const { refundStake } = require('../services/serviceClients');
 
 const router = express.Router();
@@ -33,6 +33,19 @@ router.post('/sessions/:sessionId/lock', async (req, res, next) => {
       status: 'LOCKED',
       expiredPlayers,
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/sessions/:sessionId/reopen', async (req, res, next) => {
+  try {
+    const sessionId = Number(req.params.sessionId);
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ error: 'Invalid session ID.' });
+    }
+    const updated = await reopenSession(sessionId);
+    res.json({ sessionId, status: 'OPEN', updated });
   } catch (error) {
     next(error);
   }

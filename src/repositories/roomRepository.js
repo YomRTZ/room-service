@@ -270,6 +270,17 @@ async function leaveSession(sessionId, telegramId) {
   };
 }
 
+async function reopenSession(sessionId) {
+  const result = await pool.query(
+    `UPDATE room_sessions
+     SET status = 'OPEN',
+         locked_at = NULL
+     WHERE id = $1 AND status = 'LOCKED'`,
+    [sessionId]
+  );
+  return Boolean(result.rowCount);
+}
+
 async function completeSession(sessionId) {
   const result = await pool.query(
     `UPDATE room_sessions
@@ -336,6 +347,7 @@ module.exports = {
   removeUnpaidReservation,
   removeSessionPlayer,
   lockSession,
+  reopenSession,
   completeSession,
   persistSessionPhase,
   leaveSession,
