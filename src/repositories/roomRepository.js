@@ -239,6 +239,64 @@ async function removeSessionPlayer(sessionId, telegramId) {
   );
 }
 
+/**
+ * leaveSession
+ *
+ * Removes a player from a session before the game starts.
+ * Returns:
+ *   { found, stakePaid, cartelaChosen, stakeAmount }
+ *
+ * The caller is responsible for deciding what to do based on these flags:
+ *   - !found           → player was never in this session
+ *   - found, !stakePaid → unpaid reservation; just delete the row, no refund needed
+ *   - found, stakePaid, !cartelaChosen → refund the stake then remove
+ *   - found, stakePaid, cartelaChosen  → caller must cancel the whole session
+ */
+async function leaveSession(sessionId, telegramId) {
+  const result = await pool.query(
+    `SELECT stake_paid, cartela_number, stake_amount
+     FROM room_session_players
+     WHERE session_id = $1 AND telegram_id = $2`,
+    [sessionId, telegramId]
+  );
+  if (!result.rowCount) return { found: false };
+
+  const row = result.rows[0];
+  return {
+    found: true,
+    stakePaid: Boolean(row.stake_paid),
+    cartelaChosen: row.cartela_number !== null,
+    stakeAmount: Number(row.stake_amount),
+  };
+}
+
+async function completeSession(sessionId) {
+  const result = await pool.query(
+    `UPDATE room_sessions
+     SET status = 'COMPLETED',
+         completed_at = CURRENT_TIMESTAMP
+     WHERE id = $1 AND status <> 'COMPLETED'`,
+    [sessionId]
+  );
+  return Boolean(result.rowCount);
+}
+
+async function persistSessionPhase(sessionId, { entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount }) {
+  const sets = [];
+  const values = [sessionId];
+  let idx = 2;
+  if (entryEndsAt !== undefined)    { sets.push(`entry_ends_at = $${idx++}`);     values.push(entryEndsAt ? new Date(entryEndsAt) : null); }
+  if (selectionEndsAt !== undefined) { sets.push(`selection_ends_at = $${idx++}`); values.push(selectionEndsAt ? new Date(selectionEndsAt) : null); }
+  if (lockedAt !== undefined)        { sets.push(`locked_at = $${idx++}`);          values.push(lockedAt ? new Date(lockedAt) : null); }
+  if (cancelledAt !== undefined)     { sets.push(`cancelled_at = $${idx++}`);       values.push(cancelledAt ? new Date(cancelledAt) : null); }
+  if (playerCount !== undefined)     { sets.push(`player_count = $${idx++}`);       values.push(playerCount); }
+  if (!sets.length) return;
+  await pool.query(
+    `UPDATE room_sessions SET ${sets.join(', ')} WHERE id = $1`,
+    values
+  );
+}
+
 async function lockSession(sessionId) {
   const client = await pool.connect();
   try {
@@ -278,4 +336,7 @@ module.exports = {
   removeUnpaidReservation,
   removeSessionPlayer,
   lockSession,
+  completeSession,
+  persistSessionPhase,
+  leaveSession,
 };

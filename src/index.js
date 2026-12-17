@@ -1,8 +1,16 @@
 const express = require('express');
+const pinoHttp = require('pino-http');
+const pool = require('./config/database');
 const redis = require('./config/redis');
 const roomRoutes = require('./routes/roomRoutes');
 const internalRoutes = require('./routes/internalRoutes');
 const runMigrations = require('./config/runMigrations');
+
+const logger = pinoHttp({
+  name: 'room-service',
+  level: process.env.LOG_LEVEL || 'info',
+  autoLogging: { ignore: (req) => req.url === '/health' },
+});
 
 const app = express();
 const PORT = Number(process.env.PORT || 3002);
@@ -18,6 +26,7 @@ const allowedOrigins = [...new Set([
 }).filter(Boolean))];
 
 app.disable('x-powered-by');
+app.use(logger);
 app.use(express.json({ limit: '32kb' }));
 app.use((req, res, next) => {
   const origin = req.get('Origin');
@@ -64,12 +73,7 @@ app.use((error, _req, res, _next) => {
   });
 });
 
-function startKeepAlive(port) {
-  const interval = 4 * 60 * 1000;
-  setInterval(() => {
-    fetch(`http://127.0.0.1:${port}/health`).catch(() => {});
-  }, interval);
-}
+let httpServer;
 
 async function start() {
   for (const name of ['INTERNAL_API_KEY', 'PLAYER_SERVICE_URL', 'GAME_SERVICE_URL']) {
@@ -77,9 +81,8 @@ async function start() {
   }
   await redis.connect();
   await runMigrations();
-  app.listen(PORT, () => {
+  httpServer = app.listen(PORT, () => {
     console.log(`room-service running on port ${PORT}`);
-    startKeepAlive(PORT);
   });
 }
 
@@ -87,3 +90,18 @@ start().catch((error) => {
   console.error('[room-service] Startup error:', error);
   process.exit(1);
 });
+
+function shutdown(signal) {
+  console.log(`[room-service] ${signal} received — shutting down gracefully`);
+  httpServer.close(() => {
+    Promise.all([redis.quit(), pool.end()])
+      .then(() => process.exit(0))
+      .catch((err) => {
+        console.error('[room-service] Error during shutdown:', err);
+        process.exit(1);
+      });
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.once('SIGTERM', () => shutdown('SIGTERM'));
+process.once('SIGINT',  () => shutdown('SIGINT'));

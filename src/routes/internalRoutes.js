@@ -1,7 +1,7 @@
 const express = require('express');
 const redis = require('../config/redis');
 const requireInternalKey = require('../middleware/requireInternalKey');
-const { lockSession, removeSessionPlayer } = require('../repositories/roomRepository');
+const { lockSession, completeSession, removeSessionPlayer, persistSessionPhase } = require('../repositories/roomRepository');
 const { refundStake } = require('../services/serviceClients');
 
 const router = express.Router();
@@ -33,6 +33,35 @@ router.post('/sessions/:sessionId/lock', async (req, res, next) => {
       status: 'LOCKED',
       expiredPlayers,
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/sessions/:sessionId/complete', async (req, res, next) => {
+  try {
+    const sessionId = Number(req.params.sessionId);
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ error: 'Invalid session ID.' });
+    }
+    const updated = await completeSession(sessionId);
+    res.json({ sessionId, status: 'COMPLETED', updated });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// Called by game-service whenever a phase boundary is crossed so the
+// room_sessions row always reflects the durable lifecycle timestamps.
+router.post('/sessions/:sessionId/phase', async (req, res, next) => {
+  try {
+    const sessionId = Number(req.params.sessionId);
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ error: 'Invalid session ID.' });
+    }
+    const { entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount } = req.body || {};
+    await persistSessionPhase(sessionId, { entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount });
+    res.json({ sessionId, updated: true });
   } catch (error) {
     next(error);
   }

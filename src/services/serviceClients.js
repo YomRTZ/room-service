@@ -71,4 +71,16 @@ async function notifyGame(path, body) {
   return postJson(`${GAME_SERVICE_URL}${path}`, body);
 }
 
-module.exports = { resolvePlayer, debitStake, refundStake, notifyGame };
+async function cancelSessionInGameService(sessionId) {
+  return postJson(`${GAME_SERVICE_URL}/internal/sessions/${sessionId}/cancel`, {});
+}
+
+async function pushPhaseToRoom(sessionId, phase) {
+  try {
+    await postJson(`${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/phase`, phase);
+  } catch (err) {
+    console.error(`[room-service] pushPhase failed for session ${sessionId}:`, err.message);
+  }
+}
+
+module.exports = { resolvePlayer, debitStake, refundStake, notifyGame, cancelSessionInGameService, pushPhaseToRoom };

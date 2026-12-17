@@ -9,17 +9,38 @@ const {
   clearCartelaSelection,
   markStakePaid,
   removeUnpaidReservation,
+  leaveSession,
 } = require('../repositories/roomRepository');
 const {
   resolvePlayer,
   debitStake,
   refundStake,
   notifyGame,
+  cancelSessionInGameService,
 } = require('../services/serviceClients');
 
 const router = express.Router();
 const ALLOWED_STAKES = new Set([10, 20, 50, 100]);
 const CARTELA_TTL_SECONDS = 60 * 60;
+const LIVE_SESSION_STATUSES = ['WAITING', 'SELECTING', 'PLAYING'];
+
+function sessionStateKey(sessionId) {
+  return `session:${sessionId}:state`;
+}
+
+async function readSessionState(sessionId) {
+  const value = await redis.get(sessionStateKey(sessionId));
+  return value ? JSON.parse(value) : null;
+}
+
+function sessionAcceptsEntries(state) {
+  return Boolean(
+    state
+    && state.status === 'WAITING'
+    && Number.isFinite(state.entryEndsAt)
+    && Date.now() < state.entryEndsAt
+  );
+}
 
 function cartelaKeys(sessionId) {
   return {
@@ -84,14 +105,14 @@ async function getLobby(session) {
     .sort((left, right) => left - right);
   const players = await redis.hVals(keys.players);
   const stateValue = await redis.get(`session:${session.id}:state`);
-  const state = stateValue ? JSON.parse(stateValue) : { status: 'WAITING' };
+  const state = stateValue ? JSON.parse(stateValue) : null;
 
   return {
     sessionId: session.id,
     roomId: session.room_id,
     stakeAmount: Number(session.stake_amount),
     commissionPercent: Number(session.commission_percent),
-    status: state.status || 'WAITING',
+    status: state?.status || (session.status === 'OPEN' ? 'WAITING' : 'FINISHED'),
     countdownEndsAt: state.countdownEndsAt || null,
     entryEndsAt: state.entryEndsAt || null,
     selectionEndsAt: state.selectionEndsAt || null,
@@ -126,9 +147,8 @@ router.get('/lobby', async (req, res, next) => {
     const player = await authenticatePlayer(req);
     const membership = await findActiveMembership(stakeAmount, player.telegramId);
     if (membership) {
-      const stateValue = await redis.get(`session:${membership.id}:state`);
-      const state = stateValue ? JSON.parse(stateValue) : null;
-      if (state && ['WAITING', 'SELECTING', 'PLAYING'].includes(state.status)) {
+      const state = await readSessionState(membership.id);
+      if (state && LIVE_SESSION_STATUSES.includes(state.status)) {
         await notifyGame('/internal/sessions/register', {
           sessionId: membership.id,
           roomId: membership.room_id,
@@ -163,7 +183,7 @@ router.get('/lobby', async (req, res, next) => {
 
 router.post('/enter', async (req, res, next) => {
   let reservation;
-  const { sessionId, stakeAmount } = req.body || {};
+  let { sessionId, stakeAmount } = req.body || {};
 
   try {
     if (!Number.isInteger(sessionId) || sessionId <= 0 ||
@@ -172,6 +192,54 @@ router.post('/enter', async (req, res, next) => {
     }
 
     const player = await authenticatePlayer(req);
+
+    let targetSessionId = sessionId;
+    let state = await readSessionState(targetSessionId);
+
+    // Rejoin path: the player is already seated in the requested session and
+    // that session is still live (waiting, selecting, or playing).
+    if (state && LIVE_SESSION_STATUSES.includes(state.status)) {
+      const keys = cartelaKeys(targetSessionId);
+      const existingPlayer = await redis.hGet(keys.players, player.telegramId);
+      if (existingPlayer) {
+        await notifyGame(`/internal/sessions/${targetSessionId}/refresh`, {});
+        return res.json({
+          sessionId: targetSessionId,
+          cartelaNumber: JSON.parse(existingPlayer).cartelaNumber,
+          card: null,
+          balance: player.balance,
+          status: 'joined',
+        });
+      }
+    }
+
+    // The requested room is closed (or its entry window ended): fall back to
+    // the player's live membership for this stake, otherwise open the next
+    // session for the selected stake automatically.
+    if (!sessionAcceptsEntries(state)) {
+      const membership = await findActiveMembership(stakeAmount, player.telegramId);
+      const membershipState = membership ? await readSessionState(membership.id) : null;
+      if (sessionAcceptsEntries(membershipState)) {
+        targetSessionId = membership.id;
+        state = membershipState;
+      } else {
+        const session = await getOrCreateOpenSession(stakeAmount);
+        await notifyGame('/internal/sessions/register', {
+          sessionId: session.id,
+          roomId: session.room_id,
+          stakeAmount,
+          commissionPercent: Number(session.commission_percent),
+          createdAt: session.created_at,
+        });
+        targetSessionId = session.id;
+        state = await readSessionState(targetSessionId);
+      }
+      if (!sessionAcceptsEntries(state)) {
+        return res.status(409).json({ error: 'This room just closed. Please try joining again.' });
+      }
+    }
+
+    sessionId = targetSessionId;
     const keys = cartelaKeys(sessionId);
     const existingPlayer = await redis.hGet(keys.players, player.telegramId);
     if (existingPlayer) {
@@ -183,15 +251,6 @@ router.post('/enter', async (req, res, next) => {
         balance: player.balance,
         status: 'joined',
       });
-    }
-
-    const stateValue = await redis.get(`session:${sessionId}:state`);
-    const state = stateValue ? JSON.parse(stateValue) : null;
-    if (!state || state.status !== 'WAITING' || !Number.isFinite(state.entryEndsAt)) {
-      return res.status(409).json({ error: 'The room entry window has ended. Choose another room.' });
-    }
-    if (Date.now() >= state.entryEndsAt) {
-      return res.status(409).json({ error: 'The room entry window has ended. Choose another room.' });
     }
 
     reservation = await reserveRoomEntry({
@@ -311,6 +370,73 @@ router.post('/cartela', async (req, res, next) => {
     }
 
     res.json({ sessionId, cartelaNumber, card, status: 'selected' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/leave', async (req, res, next) => {
+  try {
+    const { sessionId } = req.body || {};
+    if (!Number.isInteger(sessionId) || sessionId <= 0) {
+      return res.status(400).json({ error: 'Invalid session ID.' });
+    }
+
+    const player = await authenticatePlayer(req);
+
+    // Check the session's current Redis state — only allow leaving while
+    // WAITING or SELECTING (not mid-game).
+    const stateValue = await redis.get(`session:${sessionId}:state`);
+    const state = stateValue ? JSON.parse(stateValue) : null;
+    if (!state || !['WAITING', 'SELECTING'].includes(state.status)) {
+      return res.status(409).json({ error: 'You cannot leave a game that is already in progress.' });
+    }
+
+    const membership = await leaveSession(sessionId, player.telegramId);
+    if (!membership.found) {
+      return res.status(404).json({ error: 'You are not in this room.' });
+    }
+
+    // ── Case 1: unpaid reservation — just clean up, no refund needed ────────
+    if (!membership.stakePaid) {
+      await redis.hDel(`session:${sessionId}:players`, player.telegramId);
+      // removeUnpaidReservation already imported
+      const { removeUnpaidReservation: removeUnpaid } = require('../repositories/roomRepository');
+      await removeUnpaid(sessionId, player.telegramId);
+      await notifyGame(`/internal/sessions/${sessionId}/refresh`, {});
+      return res.json({ sessionId, left: true, refunded: false, gameCancelled: false });
+    }
+
+    // ── Case 2: paid, NO cartela chosen — refund stake, remove player ───────
+    if (!membership.cartelaChosen) {
+      const refund = await refundStake({
+        telegramId: player.telegramId,
+        amount: membership.stakeAmount,
+        sessionId,
+      });
+      await redis.hDel(`session:${sessionId}:players`, player.telegramId);
+      const { removeSessionPlayer } = require('../repositories/roomRepository');
+      await removeSessionPlayer(sessionId, player.telegramId);
+      await notifyGame(`/internal/sessions/${sessionId}/refresh`, {});
+      await refreshUser().catch(() => {});
+      return res.json({
+        sessionId,
+        left: true,
+        refunded: refund.refunded,
+        gameCancelled: false,
+        balance: refund.balance,
+      });
+    }
+
+    // ── Case 3: paid, cartela chosen — cancel the whole session ─────────────
+    // No refund for this player; game ends for everyone.
+    try {
+      await cancelSessionInGameService(sessionId);
+    } catch (err) {
+      // If game-service already cancelled it, that's fine.
+      if (err.status !== 404 && err.status !== 409) throw err;
+    }
+    return res.json({ sessionId, left: true, refunded: false, gameCancelled: true });
   } catch (error) {
     next(error);
   }
