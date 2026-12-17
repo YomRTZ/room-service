@@ -71,6 +71,20 @@ async function notifyGame(path, body) {
   return postJson(`${GAME_SERVICE_URL}${path}`, body);
 }
 
+async function fetchGameSessionWinners(sessionId) {
+  try {
+    const url = `${GAME_SERVICE_URL}/internal/sessions/${sessionId}/winners`;
+    const response = await fetch(url, {
+      headers: { 'X-Internal-Api-Key': process.env.INTERNAL_API_KEY },
+    });
+    if (!response.ok) return null;
+    const body = await response.json().catch(() => ({}));
+    return Array.isArray(body.winners) ? body.winners : null;
+  } catch {
+    return null;
+  }
+}
+
 async function cancelSessionInGameService(sessionId) {
   return postJson(`${GAME_SERVICE_URL}/internal/sessions/${sessionId}/cancel`, {});
 }
@@ -83,4 +97,4 @@ async function pushPhaseToRoom(sessionId, phase) {
   }
 }
 
-module.exports = { resolvePlayer, debitStake, refundStake, notifyGame, cancelSessionInGameService, pushPhaseToRoom };
+module.exports = { resolvePlayer, debitStake, refundStake, notifyGame, fetchGameSessionWinners, cancelSessionInGameService, pushPhaseToRoom };

@@ -16,6 +16,7 @@ const {
   debitStake,
   refundStake,
   notifyGame,
+  fetchGameSessionWinners,
   cancelSessionInGameService,
 } = require('../services/serviceClients');
 
@@ -107,17 +108,26 @@ async function getLobby(session) {
   const stateValue = await redis.get(`session:${session.id}:state`);
   const state = stateValue ? JSON.parse(stateValue) : null;
 
+  const derivedStatus = state?.status || (session.status === 'OPEN' ? 'WAITING' : 'FINISHED');
+
+  // For finished sessions, resolve winners — Redis state first, then game-service DB.
+  let winners = state?.winners || null;
+  if (!winners && derivedStatus === 'FINISHED') {
+    winners = await fetchGameSessionWinners(session.id);
+  }
+
   return {
     sessionId: session.id,
     roomId: session.room_id,
     stakeAmount: Number(session.stake_amount),
     commissionPercent: Number(session.commission_percent),
-    status: state?.status || (session.status === 'OPEN' ? 'WAITING' : 'FINISHED'),
-    countdownEndsAt: state.countdownEndsAt || null,
-    entryEndsAt: state.entryEndsAt || null,
-    selectionEndsAt: state.selectionEndsAt || null,
-    currentBall: state.currentBall || null,
-    calledNumbers: state.calledNumbers || [],
+    status: derivedStatus,
+    countdownEndsAt: state?.countdownEndsAt || null,
+    entryEndsAt: state?.entryEndsAt || null,
+    selectionEndsAt: state?.selectionEndsAt || null,
+    currentBall: state?.currentBall || null,
+    calledNumbers: state?.calledNumbers || [],
+    winners,
     playersCount: players.length,
     occupiedCartelas,
     cartelas: Array.from({ length: 100 }, (_, index) => ({
