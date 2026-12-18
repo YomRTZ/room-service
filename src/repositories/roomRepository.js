@@ -239,19 +239,7 @@ async function removeSessionPlayer(sessionId, telegramId) {
   );
 }
 
-/**
- * leaveSession
- *
- * Removes a player from a session before the game starts.
- * Returns:
- *   { found, stakePaid, cartelaChosen, stakeAmount }
- *
- * The caller is responsible for deciding what to do based on these flags:
- *   - !found           → player was never in this session
- *   - found, !stakePaid → unpaid reservation; just delete the row, no refund needed
- *   - found, stakePaid, !cartelaChosen → refund the stake then remove
- *   - found, stakePaid, cartelaChosen  → caller must cancel the whole session
- */
+// Removes a pre-game membership row and returns { found, stakePaid, cartelaChosen, stakeAmount } for the caller's refund/cancel decisions.
 async function leaveSession(sessionId, telegramId) {
   const result = await pool.query(
     `SELECT stake_paid, cartela_number, stake_amount

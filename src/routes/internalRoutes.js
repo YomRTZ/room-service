@@ -1,80 +1,53 @@
+'use strict';
+
+// internalRoutes.js — internal HTTP glue for the room-service; logic lives in use-cases.
+
 const express = require('express');
-const redis = require('../config/redis');
 const requireInternalKey = require('../middleware/requireInternalKey');
-const { lockSession, reopenSession, completeSession, removeSessionPlayer, persistSessionPhase } = require('../repositories/roomRepository');
-const { refundStake } = require('../services/serviceClients');
+const {
+  lockSessionAndRefundUnselected,
+  reopenSessionUseCase,
+  completeSessionUseCase,
+  persistPhase,
+} = require('../use-cases/roomUseCases');
 
 const router = express.Router();
 router.use(requireInternalKey);
 
+// Lock a session and refund players who never selected a cartela.
 router.post('/sessions/:sessionId/lock', async (req, res, next) => {
   try {
-    const sessionId = Number(req.params.sessionId);
-    if (!Number.isInteger(sessionId) || sessionId <= 0) {
-      return res.status(400).json({ error: 'Invalid session ID.' });
-    }
-    const unselectedPlayers = await lockSession(sessionId);
-    const expiredPlayers = [];
-    for (const player of unselectedPlayers) {
-      const refund = await refundStake({
-        telegramId: player.telegramId,
-        amount: player.stakeAmount,
-        sessionId,
-      });
-      await redis.hDel(`session:${sessionId}:players`, player.telegramId);
-      await removeSessionPlayer(sessionId, player.telegramId);
-      expiredPlayers.push({
-        telegramId: player.telegramId,
-        refunded: refund.refunded,
-      });
-    }
-    res.json({
-      sessionId,
-      status: 'LOCKED',
-      expiredPlayers,
-    });
+    res.json(await lockSessionAndRefundUnselected(Number(req.params.sessionId)));
   } catch (error) {
     next(error);
   }
 });
 
+// Reopen a prematurely locked session.
 router.post('/sessions/:sessionId/reopen', async (req, res, next) => {
   try {
-    const sessionId = Number(req.params.sessionId);
-    if (!Number.isInteger(sessionId) || sessionId <= 0) {
-      return res.status(400).json({ error: 'Invalid session ID.' });
-    }
-    const updated = await reopenSession(sessionId);
-    res.json({ sessionId, status: 'OPEN', updated });
+    res.json(await reopenSessionUseCase(Number(req.params.sessionId)));
   } catch (error) {
     next(error);
   }
 });
 
+// Mark a session completed after the game ends.
 router.post('/sessions/:sessionId/complete', async (req, res, next) => {
   try {
-    const sessionId = Number(req.params.sessionId);
-    if (!Number.isInteger(sessionId) || sessionId <= 0) {
-      return res.status(400).json({ error: 'Invalid session ID.' });
-    }
-    const updated = await completeSession(sessionId);
-    res.json({ sessionId, status: 'COMPLETED', updated });
+    res.json(await completeSessionUseCase(Number(req.params.sessionId)));
   } catch (error) {
     next(error);
   }
 });
 
-// Called by game-service whenever a phase boundary is crossed so the
-// room_sessions row always reflects the durable lifecycle timestamps.
+// Persist a phase-boundary update pushed by the game-service.
 router.post('/sessions/:sessionId/phase', async (req, res, next) => {
   try {
-    const sessionId = Number(req.params.sessionId);
-    if (!Number.isInteger(sessionId) || sessionId <= 0) {
-      return res.status(400).json({ error: 'Invalid session ID.' });
-    }
     const { entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount } = req.body || {};
-    await persistSessionPhase(sessionId, { entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount });
-    res.json({ sessionId, updated: true });
+    res.json(await persistPhase(Number(req.params.sessionId), {
+      entryEndsAt, selectionEndsAt, lockedAt, cancelledAt, playerCount,
+    }));
   } catch (error) {
     next(error);
   }

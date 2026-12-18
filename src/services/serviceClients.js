@@ -1,14 +1,19 @@
-const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY;
+'use strict';
+
+// serviceClients.js — every outbound HTTP call made by the room-service.
+
+const INTERNAL_API_KEY   = process.env.INTERNAL_API_KEY;
 const PLAYER_SERVICE_URL = process.env.PLAYER_SERVICE_URL;
-const GAME_SERVICE_URL = process.env.GAME_SERVICE_URL;
+const GAME_SERVICE_URL   = process.env.GAME_SERVICE_URL;
 const SERVICE_REQUEST_TIMEOUT_MS = 15_000;
-const SERVICE_REQUEST_ATTEMPTS = 3;
-const SERVICE_RETRY_DELAY_MS = 1_000;
+const SERVICE_REQUEST_ATTEMPTS   = 3;
+const SERVICE_RETRY_DELAY_MS    = 1_000;
 
 function waitForRetry() {
   return new Promise((resolve) => setTimeout(resolve, SERVICE_RETRY_DELAY_MS));
 }
 
+// POST JSON with retry on 5xx; throws a status-tagged error on failure.
 async function postJson(url, body, internal = true) {
   const headers = { 'Content-Type': 'application/json' };
   if (internal) headers['X-Internal-Api-Key'] = INTERNAL_API_KEY;
@@ -46,10 +51,14 @@ async function postJson(url, body, internal = true) {
   return result;
 }
 
+// Player-service calls
+
+// Resolve a Telegram identity from initData.
 async function resolvePlayer(initData) {
   return postJson(`${PLAYER_SERVICE_URL}/internal/players/resolve`, { initData });
 }
 
+// Debit a room stake in the player's wallet.
 async function debitStake({ telegramId, amount, idempotencyKey }) {
   return postJson(`${PLAYER_SERVICE_URL}/internal/wallet/stakes/debit`, {
     telegramId,
@@ -58,6 +67,7 @@ async function debitStake({ telegramId, amount, idempotencyKey }) {
   });
 }
 
+// Refund an unselected-room stake in the player's wallet.
 async function refundStake({ telegramId, amount, sessionId }) {
   return postJson(`${PLAYER_SERVICE_URL}/internal/wallet/stakes/refund`, {
     telegramId,
@@ -67,15 +77,18 @@ async function refundStake({ telegramId, amount, sessionId }) {
   });
 }
 
+// Game-service calls
+
+// Notify the game-service (session register/refresh, etc.).
 async function notifyGame(path, body) {
   return postJson(`${GAME_SERVICE_URL}${path}`, body);
 }
 
+// Best-effort winners lookup; returns null on any failure.
 async function fetchGameSessionWinners(sessionId) {
   try {
-    const url = `${GAME_SERVICE_URL}/internal/sessions/${sessionId}/winners`;
-    const response = await fetch(url, {
-      headers: { 'X-Internal-Api-Key': process.env.INTERNAL_API_KEY },
+    const response = await fetch(`${GAME_SERVICE_URL}/internal/sessions/${sessionId}/winners`, {
+      headers: { 'X-Internal-Api-Key': INTERNAL_API_KEY },
     });
     if (!response.ok) return null;
     const body = await response.json().catch(() => ({}));
@@ -85,16 +98,16 @@ async function fetchGameSessionWinners(sessionId) {
   }
 }
 
+// Cancel a session in the game-service.
 async function cancelSessionInGameService(sessionId) {
   return postJson(`${GAME_SERVICE_URL}/internal/sessions/${sessionId}/cancel`, {});
 }
 
-async function pushPhaseToRoom(sessionId, phase) {
-  try {
-    await postJson(`${process.env.ROOM_SERVICE_URL}/internal/sessions/${sessionId}/phase`, phase);
-  } catch (err) {
-    console.error(`[room-service] pushPhase failed for session ${sessionId}:`, err.message);
-  }
-}
-
-module.exports = { resolvePlayer, debitStake, refundStake, notifyGame, fetchGameSessionWinners, cancelSessionInGameService, pushPhaseToRoom };
+module.exports = {
+  resolvePlayer,
+  debitStake,
+  refundStake,
+  notifyGame,
+  fetchGameSessionWinners,
+  cancelSessionInGameService,
+};
